@@ -42,7 +42,7 @@ import polars as pl
 import torch
 from sklearn.metrics import log_loss
 
-import pass_gnn as pg
+import gnn_common as common
 import press_beat as pb
 import press_reaction as pr
 
@@ -57,14 +57,14 @@ pr.SMOKE = SMOKE
 # --- stage 1: the routes ----------------------------------------------------------------
 def frame_routes(frames, gnn, flight):
     """(frames table, routes table) for the labelled frames of one match, everyone frozen."""
-    first = pr._options(gnn, [pg.make_graph(f["pos"], f["vel"], f["team_of"], f["keepers"], f["carrier"], f["team"])
+    first = pr._options(gnn, [common.make_graph(f["pos"], f["vel"], f["team_of"], f["keepers"], f["carrier"], f["team"])
                               for f in frames])
     graphs, owner = [], []
     for i, (f, opts) in enumerate(zip(frames, first)):
         f["targets"] = pr.targets(f["pos"], f["team_of"], f["team"], f["unit"], f["pos"][f["carrier"]][0], f["carrier"])
         for j in opts:
             if j not in f["targets"]:
-                graphs.append(pg.make_graph(f["pos"], f["vel"], f["team_of"], f["keepers"], j, f["team"]))
+                graphs.append(common.make_graph(f["pos"], f["vel"], f["team_of"], f["keepers"], j, f["team"]))
                 owner.append((i, j))
     second = pr._options(gnn, graphs)
     fr = [dict(match_id=f["match_id"], event_id=f["event_id"], frame=f["frame"], y=f["y"],
@@ -86,9 +86,9 @@ def frame_routes(frames, gnn, flight):
 
 def build_routes():
     t0 = time.time()
-    dirs = sorted(d for d in pg.DATA_DIR.iterdir() if d.is_dir())
+    dirs = sorted(d for d in common.DATA_DIR.iterdir() if d.is_dir())
     if SMOKE:
-        dirs = [d for d in dirs if int(d.name) in pg.POSE_MATCHES][:1] + [d for d in dirs if int(d.name) not in pg.POSE_MATCHES][:3]
+        dirs = [d for d in dirs if int(d.name) in common.POSE_MATCHES][:1] + [d for d in dirs if int(d.name) not in common.POSE_MATCHES][:3]
     labels = pl.read_parquet(pb.OUT_DIR / "press_beat_labels.parquet").filter(pl.col("beat").is_not_null(), pl.col("settled"))
     meta = {d: pr.match_meta(d) for d in dirs}
     pps = {d: pb.load_possessions(d) for d in dirs}
@@ -98,7 +98,7 @@ def build_routes():
     frames, routes = [], []
     for d in dirs:
         m = int(d.name)
-        fr = pr.label_frames(d, labels, pps[d], *meta[d], pr.STRIDE_HELD_OUT if m in pg.POSE_MATCHES else pr.STRIDE_TRAIN)
+        fr = pr.label_frames(d, labels, pps[d], *meta[d], pr.STRIDE_HELD_OUT if m in common.POSE_MATCHES else pr.STRIDE_TRAIN)
         a, b = frame_routes(fr, gnn, flight)
         frames.append(a)
         routes.append(b)
@@ -181,8 +181,8 @@ def main():
           f"a 3 s route (two ~10 m passes) keeps {math.exp(-3 / t):.0%}, a 5 s one (two ~30 m) {math.exp(-5 / t):.0%}")
 
     cols = ["p_one", "p_cap30", "p_uncapped", "p_cap_fit", "p_decay", "p_const"]
-    pose = preds.filter(pl.col("match_id").is_in(list(pg.POSE_MATCHES)))
-    rest = preds.filter(~pl.col("match_id").is_in(list(pg.POSE_MATCHES)))
+    pose = preds.filter(pl.col("match_id").is_in(list(common.POSE_MATCHES)))
+    rest = preds.filter(~pl.col("match_id").is_in(list(common.POSE_MATCHES)))
     samples = [("pose matches (pass GNN held out)", pose), ("18 other matches", rest)]
     scores = pl.DataFrame([pr.score(df, name, c) for name, df in samples if df.height for c in cols])
     print("\nP(beat) against the labels (tau and the fitted cap cross-fitted by match):")

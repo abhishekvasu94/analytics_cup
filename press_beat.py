@@ -64,10 +64,11 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
+import gnn_common as common
 import pass_gnn as pg
 
 OUT_DIR = Path(__file__).resolve().parent / "outputs" / "press_beat"
-FPS = pg.FPS
+FPS = common.FPS
 UNIT_MARGIN_M = 2.0         # opponents this far past halfway (or deeper in T's half) press
 BACK_LINE_M = 6.0           # opponents this close to their deepest outfield player are the back line
 POCKET_M = 5.0             # a spot inside the hull with no opponent this close is a pocket
@@ -204,7 +205,7 @@ def onward(spot, mates_xy, opp_xy, unit_xy=()):
             run = False
             break
     passing = any((mx >= x - OUTLET_BACK_M or in_hull(hull, (mx, my))) and 0 < math.hypot(mx - x, my - y) <= OUTLET_MAX_M
-                  and (f := pg.features(spot, (mx, my), opp_xy, False))["lane_m"] >= OUTLET_LANE_M
+                  and (f := common.features(spot, (mx, my), opp_xy, False))["lane_m"] >= OUTLET_LANE_M
                   and f["open_m"] >= OUTLET_OPEN_M for mx, my in mates_xy)
     return "both" if run and passing else "run" if run else "pass" if passing else None
 
@@ -328,7 +329,7 @@ def compare_skillcorner(labels: pl.DataFrame, pp: pl.DataFrame) -> pl.DataFrame:
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     labels, pps = [], []
-    for d in sorted(pg.DATA_DIR.iterdir()):
+    for d in sorted(common.DATA_DIR.iterdir()):
         if not d.is_dir():
             continue
         t0 = time.time()
