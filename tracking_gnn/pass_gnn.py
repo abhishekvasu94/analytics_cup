@@ -55,7 +55,7 @@ from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from torch import nn
 from torch.nn import functional as F
 
-from . import gnn_common as common    # shared with ball_loss_gnn.py
+from tracking_gnn import gnn_common as common    # shared with ball_loss_gnn.py
 
 OUT_OF_PLAY = ["throw_in_for", "throw_in_against", "corner_against", "goal_kick_for"]   # as in the ball-loss GAM
 RECEIVER_WINDOW_S = 1.5     # a receiver losing the ball this soon counts against the pass

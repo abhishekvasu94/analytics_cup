@@ -49,7 +49,7 @@ from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from torch import nn
 from torch.nn import functional as F
 
-from . import gnn_common as common
+from tracking_gnn import gnn_common as common
 
 TARGETS = ["release", "on_ball"]
 RELEASE_ENDS = ["pass", "shot"]                    # possession ends that count as releasing the ball
