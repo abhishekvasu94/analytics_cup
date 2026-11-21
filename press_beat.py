@@ -64,8 +64,8 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
-import gnn_common as common
-import pass_gnn as pg
+from tracking_gnn import gnn_common as common
+from tracking_gnn import pass_gnn as pg
 
 OUT_DIR = Path(__file__).resolve().parent / "outputs" / "press_beat"
 FPS = common.FPS
@@ -77,7 +77,8 @@ START_TOL_M = 2.0           # settled: an opponent this far in front of the ball
 START_MAX_AHEAD = 1         # ... and this many may be further in front
 OUTLET_BACK_M = 2.0         # an onward pass may go at most this far backwards (forward or sideways)
 OUTLET_MAX_M = 35.0         # ... and at most this far
-OUTLET_LANE_M = 3.0         # ... through a lane this clear (pass_gnn.features lane_m)
+OUTLET_LANE_M = 3.0         # ... through a lane this clear (_lane_clear)
+LANE_TRIM_M = 2.0           # the lane is the pass minus this much at each end
 OUTLET_OPEN_M = 3.0         # ... to a teammate with no opponent this close
 RUN_CONE_DEG = 60.0         # space to run: no opponent within RUN_CLEAR_M in this cone ahead of him
 RUN_CLEAR_M = 7.0
@@ -191,6 +192,27 @@ def in_hull(hull, p):
     return x_min <= p[0] <= x_max
 
 
+def _segment_distance(p, a, b):
+    """Distance from point p to the segment a -> b."""
+    (px, py), (ax, ay), (bx, by) = p, a, b
+    dx, dy = bx - ax, by - ay
+    t = 0.0 if dx == dy == 0 else min(1.0, max(0.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
+    return math.hypot(px - ax - t * dx, py - ay - t * dy)
+
+
+def _lane_clear(passer, mate, opp_xy):
+    """Whether every opponent is at least OUTLET_LANE_M from the pass passer -> mate,
+    trimmed by LANE_TRIM_M at each end (just its midpoint if too short to trim)."""
+    d = math.hypot(mate[0] - passer[0], mate[1] - passer[1])
+    if d <= 2 * LANE_TRIM_M:
+        a = b = ((passer[0] + mate[0]) / 2, (passer[1] + mate[1]) / 2)
+    else:
+        k = LANE_TRIM_M / d
+        a = (passer[0] + k * (mate[0] - passer[0]), passer[1] + k * (mate[1] - passer[1]))
+        b = (mate[0] - k * (mate[0] - passer[0]), mate[1] - k * (mate[1] - passer[1]))
+    return all(_segment_distance(o, a, b) >= OUTLET_LANE_M for o in opp_xy)
+
+
 def onward(spot, mates_xy, opp_xy, unit_xy=()):
     """How the player at `spot` can play on: 'pass' (an accessible forward or sideways
     pass, or a backward one to a teammate inside the unit's hull), 'run' (space to run
@@ -205,8 +227,8 @@ def onward(spot, mates_xy, opp_xy, unit_xy=()):
             run = False
             break
     passing = any((mx >= x - OUTLET_BACK_M or in_hull(hull, (mx, my))) and 0 < math.hypot(mx - x, my - y) <= OUTLET_MAX_M
-                  and (f := common.features(spot, (mx, my), opp_xy, False))["lane_m"] >= OUTLET_LANE_M
-                  and f["open_m"] >= OUTLET_OPEN_M for mx, my in mates_xy)
+                  and _lane_clear(spot, (mx, my), opp_xy)
+                  and all(math.hypot(ox - mx, oy - my) >= OUTLET_OPEN_M for ox, oy in opp_xy) for mx, my in mates_xy)
     return "both" if run and passing else "run" if run else "pass" if passing else None
 
 

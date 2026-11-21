@@ -25,12 +25,10 @@ the distance between each pair) on the tracking frame at the start of the window
 positions flipped so the carrier's team attacks +x: every player's position,
 velocity (over 0.4 s) and acceleration (the change in velocity over the last 0.4 s, from
 the frames 0.4 s and 0.8 s earlier: gnn_common.accelerations), teammate / carrier /
-goalkeeper flags (common.NODE_FEATURES), and for teammates the
-pass features of a pass from the carrier to them (gnn_common.features), so open lanes
-and outlets are there to use (none when common.USE_OPTION_FEATURES is False). Readout: the carrier's node and the mean over all nodes,
-one logit per target.
+goalkeeper flags (common.NODE_FEATURES). Readout: the carrier's node and the mean over
+all nodes, one logit per target.
 
-Scoring: grouped cross-validation, N_FOLDS folds of whole matches (early-stopped on 2
+Scoring: grouped cross-validation, folds of whole matches (early-stopped on 2
 of the training matches), scored on the held-out windows (on_ball on the keep windows):
 log loss, Brier, AUC, against the base rate.
 Smoothness (the press credit moves one defender at a time): for held-out windows,
@@ -38,15 +36,10 @@ each opponent within 30 m of the carrier is moved 1 m in a random direction (now
 and 0.8 s earlier, so his velocity and acceleration are unchanged) and |change| in
 P(on_ball) is recorded.
 
-Outputs (outputs/ball_loss_gnn/): ball_loss_gnn_cv_scores.csv,
-ball_loss_gnn_smoothness.csv, ball_loss_gnn.pt (fitted on all 18 matches); without the
-option features each name ends in common.CKPT_TAG (_nofeat).
-
-    python ball_loss_gnn.py
+Training, scoring and saving: bin/train_ball_loss_gnn.py.
 """
 import json
 import math
-import time
 from pathlib import Path
 
 import numpy as np
@@ -56,16 +49,13 @@ from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from torch import nn
 from torch.nn import functional as F
 
-import gnn_common as common
+from . import gnn_common as common
 
-OUT_DIR = Path(__file__).resolve().parent / "outputs" / "ball_loss_gnn"
-SEED = 0
 TARGETS = ["release", "on_ball"]
 RELEASE_ENDS = ["pass", "shot"]                    # possession ends that count as releasing the ball
-WINDOW_S = 0.5                                     # released / dispossessed within this long of the snapshot
+WINDOW_S = 1.0                                     # released / dispossessed within this long of the snapshot
 LEAD = round(WINDOW_S * common.FPS)                    # ... in frames
 DROP_AFTER = ["goal_for", "goal_against", "penalty_for", "corner_for", "goal_kick_against"]
-N_FOLDS = 6
 SMOOTH_WINDOWS = 300
 
 
@@ -176,17 +166,13 @@ def graph(pos, prev, prev2, team_of, keepers, carrier, team):
 
 # --- network ----------------------------------------------------------------------------
 class LossGNN(nn.Module):
-    """The pass GNN's encoder (gnn_common.AttentionLayer); each node also gets its (scaled) pass features, then a logit
-    per target from the carrier's node and the mean over all nodes."""
+    """The pass GNN's encoder (gnn_common.AttentionLayer), then a logit per target from the
+    carrier's node and the mean over all nodes."""
 
-    def __init__(self, feat_mu, feat_sd, node_features=None):
-        """node_features: the node columns (default common.NODE_FEATURES; a checkpoint's own
-        list to load one trained without acceleration)."""
+    def __init__(self):
         super().__init__()
-        self.register_buffer("feat_mu", torch.as_tensor(feat_mu, dtype=torch.float32))
-        self.register_buffer("feat_sd", torch.as_tensor(feat_sd, dtype=torch.float32))
-        n_in = len(node_features or common.NODE_FEATURES) + len(feat_mu)   # feat_mu: one per option feature
-        self.embed = nn.Sequential(nn.Linear(n_in, common.HIDDEN), nn.GELU(), nn.Linear(common.HIDDEN, common.HIDDEN))
+        self.embed = nn.Sequential(nn.Linear(len(common.NODE_FEATURES), common.HIDDEN), nn.GELU(),
+                                   nn.Linear(common.HIDDEN, common.HIDDEN))
         self.edge = nn.Sequential(nn.Linear(3, 32), nn.GELU(), nn.Linear(32, common.HEADS * common.LAYERS))
         self.layers = nn.ModuleList(common.AttentionLayer() for _ in range(common.LAYERS))
         self.head = nn.Sequential(nn.Linear(2 * common.HIDDEN, common.HIDDEN), nn.GELU(), nn.Dropout(common.DROPOUT),
@@ -196,8 +182,7 @@ class LossGNN(nn.Module):
         xy, mask = batch["xy"], batch["node_mask"]
         d = xy[:, :, None, :] - xy[:, None, :, :]
         bias = self.edge(torch.cat([d / 30.0, d.norm(dim=-1, keepdim=True) / 30.0], -1)).permute(0, 3, 1, 2)
-        feats = torch.where(batch["opt"][..., None], (batch["feats"] - self.feat_mu) / self.feat_sd, 0.0)
-        h = self.embed(torch.cat([batch["nodes"], feats], -1))
+        h = self.embed(batch["nodes"])
         for i, layer in enumerate(self.layers):
             h = layer(h, bias[:, i * common.HEADS:(i + 1) * common.HEADS], mask)
         carrier = h[torch.arange(len(h)), batch["passer"]]
@@ -214,13 +199,12 @@ def _loss(model, batch, y):
             + F.binary_cross_entropy_with_logits(out[keep, d], y[keep, d]))
 
 
-def train(graphs, train_idx, val_idx, seed=SEED):
+def train(graphs, train_idx, val_idx, seed=0):
     """LossGNN fitted on graphs[train_idx], early-stopped on graphs[val_idx] (as pass_gnn.train)."""
     torch.manual_seed(seed)
     np.random.seed(seed)
     tr = [graphs[i] for i in train_idx]
-    feats = np.concatenate([g["feats"][g["opt"]] for g in tr])
-    model = LossGNN(feats.mean(0), feats.std(0) + 1e-6)
+    model = LossGNN()
     opt = torch.optim.AdamW(model.parameters(), lr=common.LR, weight_decay=common.WEIGHT_DECAY)
     val = [graphs[i] for i in val_idx]
     vb, vy = common.collate(val), torch.from_numpy(np.stack([g["y"] for g in val]))
@@ -281,68 +265,3 @@ def scores(y, p):
     clip = lambda v: np.clip(v, 1e-4, 1 - 1e-4)
     return [dict(model=m, log_loss=log_loss(y, clip(p[m])), brier=brier_score_loss(y, p[m]),
                  auc=roc_auc_score(y, p[m]) if p[m].std() > 0 else 0.5) for m in p]
-
-
-def main():
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    torch.set_num_threads(8)
-    rng = np.random.default_rng(SEED)
-    t0 = time.time()
-    df, graphs = build()
-    print(f"{len(graphs)} windows with the carrier tracked ({df.select('match_id', 'event_id').n_unique()} possessions, "
-          f"{df['match_id'].n_unique()} matches); released {df['release'].mean():.1%} of windows, dispossessed "
-          f"{df['on_ball'].mean():.1%} ({df.filter(pl.col('release') == 0)['on_ball'].mean():.1%} of keep windows); "
-          f"{time.time() - t0:.0f} s", flush=True)
-    matches = df["match_id"].to_numpy()
-    keep = df["release"].to_numpy() == 0
-    scored = {t: keep if t == "on_ball" else np.ones(len(df), bool) for t in TARGETS}   # on_ball is P(. | keep)
-    order = sorted(set(matches))
-    oof = {t: {"GNN": np.zeros(len(df)), "base rate": np.zeros(len(df))} for t in TARGETS}
-    smooth = []
-    for k in range(N_FOLDS):
-        test_m = set(order[k::N_FOLDS])
-        train_m = [m for m in order if m not in test_m]
-        val_m = set(train_m[:common.N_VAL_MATCHES])
-        te_ = np.isin(matches, list(test_m))
-        tr = [i for i in range(len(df)) if matches[i] not in test_m | val_m]
-        va = [i for i in range(len(df)) if matches[i] in val_m]
-        t1 = time.time()
-        model, epochs = train(graphs, tr, va)
-        test_idx = np.flatnonzero(te_)
-        p = predict(model, [graphs[i] for i in test_idx])
-        for j, t in enumerate(TARGETS):
-            y = df[t].to_numpy()
-            oof[t]["GNN"][te_] = p[:, j]
-            oof[t]["base rate"][te_] = y[~te_ & scored[t]].mean()
-        pick = rng.choice(test_idx, min(SMOOTH_WINDOWS // N_FOLDS, len(test_idx)), replace=False)
-        smooth.append(smoothness(model, [graphs[i] for i in pick], rng))
-        print(f"fold {k + 1}/{N_FOLDS}: {len(tr)} training, {te_.sum()} test, {epochs} epochs, "
-              f"{time.time() - t1:.0f} s", flush=True)
-
-    out = []
-    pl.Config.set_tbl_width_chars(160)
-    for t in TARGETS:
-        s = scored[t]
-        rows = scores(df[t].to_numpy()[s], {m: v[s] for m, v in oof[t].items()})
-        out += [r | dict(target=t) for r in rows]
-        print(f"\ntarget {t} (rate {df[t].to_numpy()[s].mean():.1%} of the {s.sum()} windows it is scored on), "
-              f"grouped CV, {N_FOLDS} folds of whole matches:")
-        print(pl.DataFrame(rows))
-    pl.DataFrame(out).write_csv(OUT_DIR / f"ball_loss_gnn_cv_scores{common.CKPT_TAG}.csv")
-    smooth = pl.concat(smooth)
-    print("\nchange in P(on the ball) when one opponent within 30 m moves 1 m:")
-    print(smooth.select(pl.len().alias("moves"), *[pl.col("gnn").quantile(q).alias(f"gnn_p{int(100 * q)}")
-                                                    for q in (0.5, 0.95, 0.99)]))
-    smooth.write_csv(OUT_DIR / f"ball_loss_gnn_smoothness{common.CKPT_TAG}.csv")
-
-    val_m = set(order[:common.N_VAL_MATCHES])
-    model, epochs = train(graphs, [i for i in range(len(df)) if matches[i] not in val_m],
-                          [i for i in range(len(df)) if matches[i] in val_m])
-    torch.save(dict(state=model.state_dict(), targets=TARGETS, node_features=common.NODE_FEATURES,
-                    option_features=common.OPTION_FEATURES), OUT_DIR / f"ball_loss_gnn{common.CKPT_TAG}.pt")
-    print(f"final model: {epochs} epochs; option features {'on' if common.USE_OPTION_FEATURES else 'off'}; "
-          f"wrote to {OUT_DIR}, {time.time() - t0:.0f} s")
-
-
-if __name__ == "__main__":
-    main()

@@ -20,11 +20,6 @@ other (a complete graph, so attention plays the role of message passing).
                   after the release for 5%)
   edge features   dx, dy and distance between the two players, turned into an
                   attention bias per head
-  option features for each teammate j, engineered pass features (OPTION_FEATURES,
-                  see gnn_common.features(): distance, progress, lane, the receiver's
-                  surroundings and location, pressure on the passer), so the network
-                  does not have to learn the geometry from scratch (none when
-                  common.USE_OPTION_FEATURES is False)
 Two heads share the encoder (multi-task, which helps with little data): for each
 teammate j a choice logit (softmax over the teammates = P(pass goes to j)) and a
 failure logit (sigmoid = P(a pass to j fails), pass_failed: lost, or the receiver
@@ -46,11 +41,7 @@ model must respond smoothly. For held-out passes, each opponent within 30 m of t
 ball is moved 1 m in a random direction and the change in the onward risk
 sum_j w_j q_j is recorded.
 
-Outputs (outputs/pass_gnn/): pass_gnn_cv_scores_22.csv, pass_gnn_smoothness_22.csv and
-pass_gnn_22.pt (the network fitted on every match, with its feature scaling); without
-the option features each name ends in common.CKPT_TAG (_nofeat).
-
-    python pass_gnn.py
+Training, scoring and saving: bin/train_pass_gnn.py.
 """
 import json
 import math
@@ -64,15 +55,12 @@ from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from torch import nn
 from torch.nn import functional as F
 
-import gnn_common as common    # shared with ball_loss_gnn.py
+from . import gnn_common as common    # shared with ball_loss_gnn.py
 
-OUT_DIR = Path(__file__).resolve().parent / "outputs" / "pass_gnn"
 OUT_OF_PLAY = ["throw_in_for", "throw_in_against", "corner_against", "goal_kick_for"]   # as in the ball-loss GAM
-RECEIVER_WINDOW_S = 1.0     # a receiver losing the ball this soon counts against the pass
-SEED = 0
+RECEIVER_WINDOW_S = 1.5     # a receiver losing the ball this soon counts against the pass
 SNAPSHOT_LAG = 5            # frames before frame_end at which the graph is taken (see below)
 USE_VELOCITY = True
-N_FOLDS = 6
 SMOOTH_PASSES = 300
 
 
@@ -157,17 +145,13 @@ def build() -> list:
 
 # --- network --------------------------------------------------------------------------
 class PassGNN(nn.Module):
-    def __init__(self, feat_mu, feat_sd, node_features=None):
-        """node_features: the node columns (default common.NODE_FEATURES; a checkpoint's own
-        list to load one trained without acceleration)."""
+    def __init__(self):
         super().__init__()
-        self.register_buffer("feat_mu", torch.as_tensor(feat_mu, dtype=torch.float32))
-        self.register_buffer("feat_sd", torch.as_tensor(feat_sd, dtype=torch.float32))
-        self.embed = nn.Sequential(nn.Linear(len(node_features or common.NODE_FEATURES), common.HIDDEN), nn.GELU(),
+        self.embed = nn.Sequential(nn.Linear(len(common.NODE_FEATURES), common.HIDDEN), nn.GELU(),
                                    nn.Linear(common.HIDDEN, common.HIDDEN))
         self.edge = nn.Sequential(nn.Linear(3, 32), nn.GELU(), nn.Linear(32, common.HEADS * common.LAYERS))
         self.layers = nn.ModuleList(common.AttentionLayer() for _ in range(common.LAYERS))
-        self.head = nn.Sequential(nn.Linear(2 * common.HIDDEN + len(feat_mu), common.HIDDEN), nn.GELU(),   # one per option feature
+        self.head = nn.Sequential(nn.Linear(2 * common.HIDDEN, common.HIDDEN), nn.GELU(),
                                   nn.Dropout(common.DROPOUT), nn.Linear(common.HIDDEN, 2))
 
     def forward(self, batch):
@@ -181,8 +165,7 @@ class PassGNN(nn.Module):
         for i, layer in enumerate(self.layers):
             h = layer(h, bias[:, i * common.HEADS:(i + 1) * common.HEADS], node_mask)
         passer = h[torch.arange(len(h)), batch["passer"]][:, None, :].expand_as(h)
-        feats = (batch["feats"] - self.feat_mu) / self.feat_sd
-        out = self.head(torch.cat([h, passer, feats], -1))
+        out = self.head(torch.cat([h, passer], -1))
         return out[..., 0].masked_fill(~batch["opt"], float("-inf")), out[..., 1]
 
 
@@ -193,13 +176,12 @@ def _loss(model, batch):
             + F.binary_cross_entropy_with_logits(fail[idx, batch["target"]], batch["failed"]))
 
 
-def train(samples, train_idx, val_idx, seed=SEED):
+def train(samples, train_idx, val_idx, seed=0):
     """PassGNN fitted on samples[train_idx], early-stopped on samples[val_idx]."""
     torch.manual_seed(seed)
     np.random.seed(seed)
     tr = [samples[i] for i in train_idx]
-    feats = np.concatenate([g["feats"][g["opt"]] for g in tr])
-    model = PassGNN(feats.mean(0), feats.std(0) + 1e-6)
+    model = PassGNN()
     opt = torch.optim.AdamW(model.parameters(), lr=common.LR, weight_decay=common.WEIGHT_DECAY)
     val = common.collate([samples[i] for i in val_idx])
     best, best_state, waited = float("inf"), None, 0
@@ -270,61 +252,30 @@ def smoothness(model, graphs, rng):
     return pl.DataFrame(rows)
 
 
-def cross_validate(samples, max_folds=N_FOLDS):
-    """Grouped CV over matches (the first `max_folds` of N_FOLDS), scored on the held-out
-    own-half passes."""
+def cross_validate(samples, n_folds, seed=0):
+    """Grouped CV over matches, `n_folds` folds of whole matches, scored on the held-out
+    own-half passes; `seed` for training and the smoothness sample."""
     matches = sorted({g["match_id"] for g in samples})
-    rng = np.random.default_rng(SEED)
+    rng = np.random.default_rng(seed)
     res = {k: [] for k in ("p", "top1", "y", "q")}
     smooth = []
-    for k in range(max_folds):
-        test_m = set(matches[k::N_FOLDS])
+    for k in range(n_folds):
+        test_m = set(matches[k::n_folds])
         train_m = [m for m in matches if m not in test_m]
         val_m = set(train_m[:common.N_VAL_MATCHES])
         tr = [i for i, g in enumerate(samples) if g["match_id"] not in test_m | val_m]
         va = [i for i, g in enumerate(samples) if g["match_id"] in val_m]
         t0 = time.time()
-        model, epochs = train(samples, tr, va)
+        model, epochs = train(samples, tr, va, seed)
         test = [g for g in samples if g["match_id"] in test_m and g["own_half"]]
         for g, (w, q) in zip(test, predict(model, test)):
             ti = list(np.flatnonzero(g["opt"])).index(g["target"])
             res["p"].append(w[ti]); res["top1"].append(int(np.argmax(w) == ti))
             res["y"].append(g["failed"]); res["q"].append(q[ti])
         smooth.append(smoothness(model, [test[i] for i in rng.choice(len(test), min(
-            SMOOTH_PASSES // N_FOLDS, len(test)), replace=False)], rng))
-        print(f"fold {k + 1}/{N_FOLDS}: {len(tr)} training graphs, {len(test)} test passes, "
+            SMOOTH_PASSES // n_folds, len(test)), replace=False)], rng))
+        print(f"fold {k + 1}/{n_folds}: {len(tr)} training graphs, {len(test)} test passes, "
               f"{epochs} epochs, {time.time() - t0:.0f} s", flush=True)
     scores = pl.DataFrame([_choice_scores("GNN", np.array(res["p"]), res["top1"]),
                            _outcome_scores("GNN", np.array(res["y"]), np.array(res["q"]))])
     return scores, pl.concat(smooth)
-
-
-def main():
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    torch.set_num_threads(8)
-    t0 = time.time()
-    samples = build()
-    own = sum(g["own_half"] for g in samples)
-    print(f"{len(samples)} open-play passes ({own} in the own half), "
-          f"{len({g['match_id'] for g in samples})} matches, {time.time() - t0:.0f} s")
-    scores, smooth = cross_validate(samples)
-    print(f"grouped CV ({N_FOLDS} folds of whole matches), scored on own-half passes:")
-    print(scores)
-    scores.write_csv(OUT_DIR / f"pass_gnn_cv_scores_22{common.CKPT_TAG}.csv")
-    print("change in onward risk sum(w q) when one opponent moves 1 m:")
-    print(smooth.select(pl.len().alias("moves"), *[pl.col("gnn").quantile(q).alias(f"p{int(100 * q)}")
-                                                    for q in (0.5, 0.95, 0.99)]))
-    smooth.write_csv(OUT_DIR / f"pass_gnn_smoothness_22{common.CKPT_TAG}.csv")
-
-    matches = sorted({g["match_id"] for g in samples})
-    val_m = set(matches[:common.N_VAL_MATCHES])
-    model, epochs = train(samples, [i for i, g in enumerate(samples) if g["match_id"] not in val_m],
-                          [i for i, g in enumerate(samples) if g["match_id"] in val_m])
-    torch.save(dict(state=model.state_dict(), option_features=common.OPTION_FEATURES, node_features=common.NODE_FEATURES),
-               OUT_DIR / f"pass_gnn_22{common.CKPT_TAG}.pt")
-    print(f"final model: {epochs} epochs; option features {'on' if common.USE_OPTION_FEATURES else 'off'}; wrote "
-          f"pass_gnn_*_22{common.CKPT_TAG} to", OUT_DIR)
-
-
-if __name__ == "__main__":
-    main()
