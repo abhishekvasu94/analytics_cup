@@ -1,5 +1,4 @@
-"""Plane geometry on (x, y) tuples: convex hulls and distances to segments."""
-import math
+"""Plane geometry on (x, y) tuples: convex hulls and whether a point is inside one."""
 
 
 def convex_hull(points):
@@ -39,11 +38,3 @@ def in_hull(hull, p):
         return False
     x_min, x_max = hull_span(hull, p[1])
     return x_min <= p[0] <= x_max
-
-
-def segment_distance(p, a, b):
-    """Distance from point p to the segment a -> b."""
-    (px, py), (ax, ay), (bx, by) = p, a, b
-    dx, dy = bx - ax, by - ay
-    t = 0.0 if dx == dy == 0 else min(1.0, max(0.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
-    return math.hypot(px - ax - t * dx, py - ay - t * dy)

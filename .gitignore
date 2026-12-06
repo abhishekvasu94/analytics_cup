@@ -1,4 +1,6 @@
 .claude/
+.vscode/
 __pycache__/
 *.py[cod]
 *.swp
+.env

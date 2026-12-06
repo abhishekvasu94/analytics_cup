@@ -1,45 +1,18 @@
-"""A graph network for what the player on the ball does in the next WINDOW_S (0.5 s):
-whether he releases the ball (passes it), and, if he keeps it, whether he loses it.
+"""
+This contains the code to train the ball loss GNN.
 
-Possessions (possessions()): every SkillCorner `player_possession` that ends in the
-team's own half, from the 18 matches without pose data. Dropped: the last possession of
-each period (no next possession), possessions followed by a goal or penalty
-(DROP_AFTER), and the restart possessions: the one straight after a dead ball and the
-kick-off (the open play that follows them is kept).
-Windows (build()): each possession is cut into WINDOW_S windows, anchored at its end
-and stepping back while the player has the ball (snapshots at frame_end - WINDOW_S,
-frame_end - 2 WINDOW_S, ... not before frame_start); a possession shorter than
-WINDOW_S (a one-touch pass, a first touch lost) keeps its one window, which starts
-before he has the ball.
-Targets, one logit each:
-  release  1 for the last window of a possession that ends in a pass or a shot (RELEASE_ENDS),
-           whatever happens to the pass (an interception is the pass GNN's q_j); 0 otherwise
-           ("keep": he still has it, is dispossessed or clears it, or wins a foul)
-  on_ball  P(lose it | keep): 1 for the last window of a possession that ends as
-           `possession_loss` (closed down and dispossessed / lost control, whoever recovers
-           the loose ball) or `clearance`; trained and scored on keep windows only
-The notebook combines them with the pass GNN (w_j, q_j: P(pass to j), P(it fails)) as
-  P(loss in the next 0.5 s) = (1 - release) * on_ball + release * sum_j w_j q_j.
-GNN: the pass GNN's encoder (gnn_common: attention over every player, a learned bias from
-the distance between each pair) on the tracking frame at the start of the window,
-positions flipped so the carrier's team attacks +x: every player's position,
-velocity (over 0.4 s) and acceleration (the change in velocity over the last 0.4 s, from
-the frames 0.4 s and 0.8 s earlier: gnn_common.accelerations), teammate / carrier /
-goalkeeper flags (common.NODE_FEATURES). Readout: the carrier's node and the mean over
-all nodes, one logit per target.
+For every frame of player possession, the network is trained to predict two
+outcomes
 
-Scoring: grouped cross-validation, folds of whole matches (early-stopped on 2
-of the training matches), scored on the held-out windows (on_ball on the keep windows):
-log loss, Brier, AUC, against the base rate.
-Smoothness (the press credit moves one defender at a time): for held-out windows,
-each opponent within 30 m of the carrier is moved 1 m in a random direction (now, 0.4 s
-and 0.8 s earlier, so his velocity and acceleration are unchanged) and |change| in
-P(on_ball) is recorded.
+1. Whether the player in possession loses the ball (either by being dispossessed,
+by clearing the ball, or by the ball going out of play: common.OUT_OF_PLAY) within the next
+WINDOW_S seconds
 
-Training, scoring and saving: bin/train_ball_loss_gnn.py.
+2. Whether the player in possession releases the ball in the next WINDOW_S seconds
+
+The training code is in bin/train_ball_loss_gnn.py.
 """
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -56,7 +29,6 @@ RELEASE_ENDS = ["pass", "shot"]                    # possession ends that count 
 WINDOW_S = 1.0                                     # released / dispossessed within this long of the snapshot
 LEAD = round(WINDOW_S * common.FPS)                    # ... in frames
 DROP_AFTER = ["goal_for", "goal_against", "penalty_for", "corner_for", "goal_kick_against"]
-SMOOTH_WINDOWS = 300
 
 
 # --- possessions and losses -------------------------------------------------------------
@@ -82,16 +54,19 @@ def load_match(match_dir: Path) -> pl.DataFrame:
 
 
 def possessions() -> pl.DataFrame:
-    """Own-half open-play possessions; dispossessed = 1 if SkillCorner ends it as
-    `possession_loss`."""
-    df = pl.concat([load_match(d) for d in sorted(common.DATA_DIR.iterdir())
+    """Own-half open-play possessions of the 18 matches without pose data (not the last of a
+    period, not a restart, not followed by a DROP_AFTER interruption); dispossessed = 1 if
+    SkillCorner ends it as `possession_loss` or `clearance`, or it is followed by an
+    interruption in common.OUT_OF_PLAY (the same list the pass GNN uses)."""
+    df = pl.concat([load_match(d) for d in sorted(common.matches_dir().iterdir())
                     if d.is_dir() and int(d.name) not in common.POSE_MATCHES])
     interruption = pl.col("game_interruption_after")
     return (df.filter(pl.col("x_end") <= 0,                                # own half (event coordinates attack +x)
                       pl.col("next_team").is_not_null(),
                       ~pl.col("from_set_piece"),
                       ~interruption.is_in(DROP_AFTER).fill_null(False))
-            .with_columns(dispossessed=(pl.col("end_type").is_in(["possession_loss", "clearance"])).cast(pl.Int8)))
+            .with_columns(dispossessed=(pl.col("end_type").is_in(["possession_loss", "clearance"])
+                                        | interruption.is_in(common.OUT_OF_PLAY).fill_null(False)).cast(pl.Int8)))
 
 
 def windows(frame_start, frame_end):
@@ -109,7 +84,7 @@ def build():
     df = possessions()
     rows, graphs = [], []
     for match_id in df["match_id"].unique().sort():
-        d = common.DATA_DIR / str(match_id)
+        d = common.matches_dir() / str(match_id)
         meta = json.loads((d / f"{match_id}_match.json").read_text())
 
         team_of = {p["id"]: p["team_id"] for p in meta["players"]}
@@ -118,50 +93,45 @@ def build():
                     .select("event_id", "attacking_side").iter_rows())
         sub = df.filter(pl.col("match_id") == match_id)
 
-        # Identify frames corresponding to every 0.5s in a possession sequence
+        # The snapshot frames of each possession: one every WINDOW_S back from its end (windows())
         snaps = {r["event_id"]: windows(r["frame_start"], r["frame_end"]) for r in sub.iter_rows(named=True)}
 
-        # Tracking frames to read: every 0.5s snapshot, and the frames VEL_LAG and 2 VEL_LAG
-        # before it (for velocities and accelerations)
+        # Tracking frames to read: every snapshot, and the frame VEL_LAG before it (for velocities)
         wanted = set()
         for ts in snaps.values():
             for t in ts:
-                wanted |= {t, t - common.VEL_LAG, t - 2 * common.VEL_LAG}
+                wanted |= {t, t - common.VEL_LAG}
         frames = common.read_frames(d / f"{match_id}_tracking_extrapolated.jsonl", wanted)
 
         for r in sub.iter_rows(named=True):
             s = -1.0 if side.get(r["event_id"]) == "right_to_left" else 1.0
             for k, t in enumerate(snaps[r["event_id"]], 1):
 
-                # Get current frame and the frames 0.4 s and 0.8 s before
+                # Get current frame and the frame 0.4 s before
                 now, before = frames.get(t), frames.get(t - common.VEL_LAG, {})
-                before2 = frames.get(t - 2 * common.VEL_LAG, {})
                 if not now or r["player_id"] not in now:
                     continue
 
                 # Flip co-ordinates if necessary
                 pos = {p: (s * x, s * y) for p, (x, y) in now.items()}
                 prev = {p: (s * x, s * y) for p, (x, y) in before.items()}
-                prev2 = {p: (s * x, s * y) for p, (x, y) in before2.items()}
 
                 row = dict(match_id=match_id, event_id=r["event_id"], window=k, frame=t,
                            release=int(k == 1 and r["end_type"] in RELEASE_ENDS),
                            on_ball=int(k == 1 and r["dispossessed"] == 1))
-                g = graph(pos, prev, prev2, team_of, keepers, r["player_id"], r["team_id"])
-                g.update(match_id=match_id, y=np.array([row[c] for c in TARGETS], np.float32),
-                         raw=dict(pos=pos, prev=prev, prev2=prev2, team_of=team_of, keepers=keepers,
-                                  carrier=r["player_id"], team=r["team_id"]))
+                g = graph(pos, prev, team_of, keepers, r["player_id"], r["team_id"])
+                g.update(match_id=match_id, y=np.array([row[c] for c in TARGETS], np.float32))
                 graphs.append(g)
                 rows.append(row)
     return pl.DataFrame(rows), graphs
 
 
-def graph(pos, prev, prev2, team_of, keepers, carrier, team):
-    """gnn_common.make_graph with the carrier as the passer (velocities from `prev`, 0.4 s
-    earlier, as in pass_gnn; accelerations also from `prev2`, 0.8 s earlier)."""
+def graph(pos, prev, team_of, keepers, carrier, team):
+    """gnn_common.make_graph with the carrier as the passer (velocities from `prev`, the
+    positions 0.4 s earlier, as in pass_gnn)."""
     vel = {p: tuple(float(np.clip((a - b) / common.VEL_WINDOW_S, -common.MAX_SPEED, common.MAX_SPEED))
                     for a, b in zip(pos[p], prev[p])) if p in prev else (0.0, 0.0) for p in pos}
-    return common.make_graph(pos, vel, team_of, keepers, carrier, team, prev, prev2)
+    return common.make_graph(pos, vel, team_of, keepers, carrier, team)
 
 
 # --- network ----------------------------------------------------------------------------
@@ -181,7 +151,8 @@ class LossGNN(nn.Module):
     def forward(self, batch):
         xy, mask = batch["xy"], batch["node_mask"]
         d = xy[:, :, None, :] - xy[:, None, :, :]
-        bias = self.edge(torch.cat([d / 30.0, d.norm(dim=-1, keepdim=True) / 30.0], -1)).permute(0, 3, 1, 2)
+        pair = torch.cat([d, d.norm(dim=-1, keepdim=True)], -1) / common.DISTANCE_SCALE_M
+        bias = self.edge(pair).permute(0, 3, 1, 2)
         h = self.embed(batch["nodes"])
         for i, layer in enumerate(self.layers):
             h = layer(h, bias[:, i * common.HEADS:(i + 1) * common.HEADS], mask)
@@ -200,7 +171,8 @@ def _loss(model, batch, y):
 
 
 def train(graphs, train_idx, val_idx, seed=0):
-    """LossGNN fitted on graphs[train_idx], early-stopped on graphs[val_idx] (as pass_gnn.train)."""
+    """(model, n_epochs): a LossGNN fitted on graphs[train_idx], early-stopped on
+    graphs[val_idx] (as pass_gnn.train), and the number of epochs it ran."""
     torch.manual_seed(seed)
     np.random.seed(seed)
     tr = [graphs[i] for i in train_idx]
@@ -239,27 +211,6 @@ def predict(model, graphs):
 
 
 # --- evaluation -------------------------------------------------------------------------
-def smoothness(model, graphs, rng):
-    """|change| in P(on_ball) when one opponent within 30 m of the carrier moves 1 m."""
-    k = TARGETS.index("on_ball")
-    out = []
-    for g in graphs:
-        raw = g["raw"]
-        cx, cy = raw["pos"][raw["carrier"]]
-        frames = (raw["pos"], raw["prev"], raw["prev2"])
-        scenes = [frames]
-        for o, (x, y) in raw["pos"].items():
-            if raw["team_of"].get(o) == raw["team"] or math.hypot(x - cx, y - cy) > 30:
-                continue
-            a = rng.uniform(0, 2 * math.pi)
-            dx, dy = math.cos(a), math.sin(a)
-            scenes.append(tuple({**fr, o: (fr[o][0] + dx, fr[o][1] + dy)} if o in fr else fr for fr in frames))
-        p_gnn = predict(model, [graph(p, q, q2, raw["team_of"], raw["keepers"], raw["carrier"], raw["team"])
-                                for p, q, q2 in scenes])[:, k]
-        out += [dict(gnn=abs(p_gnn[i] - p_gnn[0])) for i in range(1, len(scenes))]
-    return pl.DataFrame(out)
-
-
 def scores(y, p):
     """log loss, Brier, AUC per model."""
     clip = lambda v: np.clip(v, 1e-4, 1 - 1e-4)
