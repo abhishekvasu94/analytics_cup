@@ -10,9 +10,7 @@ RECEIVER_WINDOW_S seconds)
 
 The training code is in bin/train_pass_gnn.py.
 """
-import json
 import time
-from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -20,6 +18,7 @@ import torch
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from torch import nn
 from torch.nn import functional as F
+from tqdm.auto import tqdm
 
 from tracking_gnn import gnn_common as common    # shared with ball_loss_gnn.py
 
@@ -28,11 +27,10 @@ SNAPSHOT_LAG = 5            # frames before frame_end at which the graph is take
 
 
 # --- passes ---------------------------------------------------------------------------
-def load_passes(match_dir: Path, own_half_only=True) -> pl.DataFrame:
+def load_passes(match_id: int, own_half_only=True) -> pl.DataFrame:
     """Open-play passes of one match (own half only, unless not `own_half_only`):
     release frame, passer, intended receiver, outcome and the attacking direction."""
-    match_id = int(match_dir.name)
-    ev = pl.read_csv(match_dir / f"{match_id}_dynamic_events.csv", infer_schema_length=100_000)
+    ev = common.read_match_csv(match_id, "dynamic_events.csv", infer_schema_length=100_000)
 
     # Only selecting frames where a player was in possession of the ball
     pp = ev.filter(pl.col("event_type") == "player_possession").sort("frame_start")
@@ -68,16 +66,15 @@ def load_passes(match_dir: Path, own_half_only=True) -> pl.DataFrame:
 
 
 # --- graphs ---------------------------------------------------------------------------
-def load_match(match_dir: Path) -> list:
+def load_match(match_id: int) -> list:
     """One sample per open-play pass of the match (whole pitch)."""
-    match_id = int(match_dir.name)
-    meta = json.loads((match_dir / f"{match_id}_match.json").read_text())
+    meta = common.read_match_json(match_id)
     team_of = {p["id"]: p["team_id"] for p in meta["players"]}
     keepers = {p["id"] for p in meta["players"] if p["player_role"]["acronym"] == "GK"}
-    passes = load_passes(match_dir, own_half_only=False)
+    passes = load_passes(match_id, own_half_only=False)
     # the snapshot frames, and the frames VEL_LAG before them (for velocities)
-    frames = common.read_frames(match_dir / f"{match_id}_tracking_extrapolated.jsonl",
-                             {f - SNAPSHOT_LAG - k for f in passes["frame_end"] for k in (0, common.VEL_LAG)})
+    frames = common.read_frames(match_id,
+                                {f - SNAPSHOT_LAG - k for f in passes["frame_end"] for k in (0, common.VEL_LAG)})
     out = []
     for r in passes.iter_rows(named=True):
         t = r["frame_end"] - SNAPSHOT_LAG
@@ -98,8 +95,11 @@ def load_match(match_dir: Path) -> list:
 
 
 def build() -> list:
-    return [g for d in sorted(common.matches_dir().iterdir())
-            if d.is_dir() and int(d.name) not in common.POSE_MATCHES for g in load_match(d)]
+    training_matches = [match_id for match_id in common.match_ids() if match_id not in common.POSE_MATCHES]
+    samples = []
+    for match_id in tqdm(training_matches, desc="matches"):
+        samples += load_match(match_id)
+    return samples
 
 
 # --- network --------------------------------------------------------------------------

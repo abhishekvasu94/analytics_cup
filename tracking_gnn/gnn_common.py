@@ -1,9 +1,10 @@
-"""Shared by the pass GNN (pass_gnn.py) and the ball-loss GNN (ball_loss_gnn.py): where
-the match data is (matches_dir), reading tracking frames, building one graph per snapshot,
-padding graphs into a batch, the attention layer, and the network and training settings.
+"""Shared by the pass GNN (pass_gnn.py) and the ball-loss GNN (ball_loss_gnn.py): reading
+the match data (match_ids, read_match_json, read_match_csv, read_match_tracking_table,
+read_frames), building one graph per snapshot, padding graphs into a batch, the attention
+layer, and the network and training settings.
 
-The match data is SkillCorner's opendata repository (github.com/SkillCorner/opendata):
-set the environment variable OPENDATA_ROOT to the path of your checkout of it.
+If the environment variable OPENDATA_ROOT is set to the path of a checkout of it, the files are
+read from there; otherwise they are streamed from GitHub (the URLs resolved with kloppy).
 
 A graph has a node for every player on the pitch (at most MAX_N), positions flipped so
 the team on the ball attacks +x:
@@ -12,16 +13,23 @@ the team on the ball attacks +x:
                   goalkeeper, distance to the player on the ball
   options         the teammates of the player on the ball (opt), the possible receivers
 """
+import io
 import json
 import math
 import os
 from pathlib import Path
+from urllib.request import urlopen
 
 import numpy as np
+import polars as pl
 import torch
+from kloppy.utils import github_resolve_raw_data_url
 from torch import nn
+from tqdm.auto import tqdm
 
-OPENDATA_ENV_VAR = "OPENDATA_ROOT"         # environment variable: path of the opendata checkout
+OPENDATA_ENV_VAR = "OPENDATA_ROOT"         # environment variable: path of an opendata checkout (optional)
+OPENDATA_REPOSITORY, OPENDATA_BRANCH = "SkillCorner/opendata", "master"
+_streaming_hint_shown = False              # the "set OPENDATA_ROOT" hint is printed once per session
 POSE_MATCHES = {1925299, 1996435}          # excluded: kept for the pose analysis
 # SkillCorner game_interruption_after values that count as losing the ball (both models)
 OUT_OF_PLAY = ["throw_in_for", "throw_in_against", "corner_against", "goal_kick_for"]
@@ -43,27 +51,87 @@ DISTANCE_SCALE_M = 30.0     # distances fed to the networks are divided by this:
 
 
 # --- data -----------------------------------------------------------------------------
-def matches_dir() -> Path:
-    """<OPENDATA_ROOT>/data/matches: one folder per match of SkillCorner's opendata, from
-    the OPENDATA_ROOT environment variable (the path of your opendata checkout)."""
+def open_opendata_file(name: str, chunk_bytes=1_000_000):
+    """A binary file object for `name`, a file in the opendata repository's data folder (e.g.
+    "matches.json"): the local file under OPENDATA_ROOT if that environment variable is set,
+    else the file downloaded from GitHub into memory, with a progress bar (read chunk_bytes
+    at a time). Use it in a `with` block."""
     root = os.environ.get(OPENDATA_ENV_VAR)
-    if not root:
-        raise RuntimeError(f"Set the {OPENDATA_ENV_VAR} environment variable to the path of your checkout "
-                           f"of github.com/SkillCorner/opendata, e.g. export {OPENDATA_ENV_VAR}=/path/to/opendata")
-    path = Path(root).expanduser() / "data" / "matches"
-    if not path.is_dir():
-        raise RuntimeError(f"{path} does not exist: {OPENDATA_ENV_VAR} ({root}) should be the root of "
-                           f"the opendata checkout, the folder that contains data/matches")
-    return path
+    if root:
+        path = Path(root).expanduser() / "data" / name
+        if not path.exists():
+            raise RuntimeError(f"{path} does not exist: {OPENDATA_ENV_VAR} ({root}) should be the root of "
+                               f"a checkout of github.com/{OPENDATA_REPOSITORY} (the folder that contains data/), "
+                               f"or unset it to stream the data from GitHub")
+        return open(path, "rb")
+    global _streaming_hint_shown
+    if not _streaming_hint_shown:
+        print(f"Streaming the match data from github.com/{OPENDATA_REPOSITORY}. For faster access, set the "
+              f"{OPENDATA_ENV_VAR} environment variable to a local checkout of it.", flush=True)
+        _streaming_hint_shown = True
+
+    url = github_resolve_raw_data_url(OPENDATA_REPOSITORY, OPENDATA_BRANCH, f"data/{name}")
+    contents = io.BytesIO()
+    with urlopen(url) as response:
+        total_bytes = int(response.headers.get("Content-Length") or 0) or None
+        with tqdm(total=total_bytes, unit="B", unit_scale=True, desc=Path(name).name, leave=False) as bar:
+            while True:
+                chunk = response.read(chunk_bytes)
+                if not chunk:
+                    break
+                contents.write(chunk)
+                bar.update(len(chunk))
+    contents.seek(0)
+
+    # Large files are stored with Git LFS: if their address could not be resolved, GitHub
+    # serves a small pointer file in their place
+    lfs_pointer_start = b"version https://git-lfs"
+    if contents.getvalue()[:len(lfs_pointer_start)] == lfs_pointer_start:
+        raise RuntimeError(f"GitHub served a Git LFS pointer instead of {name} ({url}); try again later, or set "
+                           f"{OPENDATA_ENV_VAR} to a local checkout of github.com/{OPENDATA_REPOSITORY}")
+    return contents
+
+
+def open_match_file(match_id, kind: str):
+    """A binary file object for one of a match's files (see open_opendata_file). kind:
+    "match.json", "tracking_extrapolated.jsonl", "dynamic_events.csv" or "phases_of_play.csv"."""
+    return open_opendata_file(f"matches/{match_id}/{match_id}_{kind}")
+
+
+def match_ids() -> list:
+    """The ids of every match in the opendata repository (its matches.json), sorted."""
+    with open_opendata_file("matches.json") as file:
+        matches = json.load(file)
+    return sorted(match["id"] for match in matches)
+
+
+def read_match_json(match_id) -> dict:
+    """The match's match.json: teams, players, pitch size and periods."""
+    with open_match_file(match_id, "match.json") as file:
+        return json.load(file)
+
+
+def read_match_csv(match_id, kind: str, **read_csv_arguments) -> pl.DataFrame:
+    """One of the match's CSV files ("dynamic_events.csv" or "phases_of_play.csv") as a
+    table; read_csv_arguments go to polars.read_csv."""
+    with open_match_file(match_id, kind) as file:
+        return pl.read_csv(file.read(), **read_csv_arguments)
+
+
+def read_match_tracking_table(match_id) -> pl.DataFrame:
+    """The match's whole tracking file, one row per frame."""
+    with open_match_file(match_id, "tracking_extrapolated.jsonl") as file:
+        return pl.read_ndjson(io.BytesIO(file.read()))
 
 
 # --- tracking -------------------------------------------------------------------------
-def read_frames(path, wanted: set) -> dict:
-    """{frame: {player_id: (x, y)}} for the wanted frames only."""
+def read_frames(match_id, wanted: set) -> dict:
+    """{frame: {player_id: (x, y)}} for the wanted frames only of the match's tracking,
+    read a line at a time."""
     out = {}
-    with open(path) as fh:
-        for line in fh:
-            frame = int(line[10:line.index(",", 10)])        # line starts '{"frame": N,'
+    with open_match_file(match_id, "tracking_extrapolated.jsonl") as file:
+        for line in file:
+            frame = int(line[10:line.index(b",", 10)])       # line starts '{"frame": N,'
             if frame in wanted:
                 out[frame] = {p["player_id"]: (p["x"], p["y"])
                               for p in json.loads(line)["player_data"]}

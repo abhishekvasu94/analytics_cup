@@ -12,15 +12,13 @@ WINDOW_S seconds
 
 The training code is in bin/train_ball_loss_gnn.py.
 """
-import json
-from pathlib import Path
-
 import numpy as np
 import polars as pl
 import torch
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from torch import nn
 from torch.nn import functional as F
+from tqdm.auto import tqdm
 
 from tracking_gnn import gnn_common as common
 
@@ -32,11 +30,10 @@ DROP_AFTER = ["goal_for", "goal_against", "penalty_for", "corner_for", "goal_kic
 
 
 # --- possessions and losses -------------------------------------------------------------
-def load_match(match_dir: Path) -> pl.DataFrame:
-    """The match's player possessions, with the next possession's team and whether it
-    came from a set piece."""
-    match_id = int(match_dir.name)
-    ev = pl.read_csv(match_dir / f"{match_id}_dynamic_events.csv", infer_schema_length=100_000)
+def load_match(match_id: int) -> pl.DataFrame:
+    """The match's player possessions, with the next possession's team, whether it came
+    from a set piece, and the direction its team attacks."""
+    ev = common.read_match_csv(match_id, "dynamic_events.csv", infer_schema_length=100_000)
     pp = (ev.filter(pl.col("event_type") == "player_possession")
           .sort("frame_start")
           .with_columns(next_team=pl.col("team_id").shift(-1).over("period")))
@@ -50,7 +47,7 @@ def load_match(match_dir: Path) -> pl.DataFrame:
     pp = pp.with_columns(from_set_piece=restart | kick_off)
     return pp.select(pl.lit(match_id).alias("match_id"), "event_id", "period", "frame_start", "frame_end",
                      "player_id", "team_id", "next_team", "end_type",
-                     "game_interruption_after", "from_set_piece", "x_end")
+                     "game_interruption_after", "from_set_piece", "x_end", "attacking_side")
 
 
 def possessions() -> pl.DataFrame:
@@ -58,8 +55,8 @@ def possessions() -> pl.DataFrame:
     period, not a restart, not followed by a DROP_AFTER interruption); dispossessed = 1 if
     SkillCorner ends it as `possession_loss` or `clearance`, or it is followed by an
     interruption in common.OUT_OF_PLAY (the same list the pass GNN uses)."""
-    df = pl.concat([load_match(d) for d in sorted(common.matches_dir().iterdir())
-                    if d.is_dir() and int(d.name) not in common.POSE_MATCHES])
+    training_matches = [match_id for match_id in common.match_ids() if match_id not in common.POSE_MATCHES]
+    df = pl.concat([load_match(match_id) for match_id in tqdm(training_matches, desc="matches (events)")])
     interruption = pl.col("game_interruption_after")
     return (df.filter(pl.col("x_end") <= 0,                                # own half (event coordinates attack +x)
                       pl.col("next_team").is_not_null(),
@@ -83,15 +80,13 @@ def build():
     window of one that ends dispossessed."""
     df = possessions()
     rows, graphs = [], []
-    for match_id in df["match_id"].unique().sort():
-        d = common.matches_dir() / str(match_id)
-        meta = json.loads((d / f"{match_id}_match.json").read_text())
+    for match_id in tqdm(df["match_id"].unique().sort(), desc="matches (tracking)"):
+        meta = common.read_match_json(match_id)
 
         team_of = {p["id"]: p["team_id"] for p in meta["players"]}
         keepers = {p["id"] for p in meta["players"] if p["player_role"]["acronym"] == "GK"}
-        side = dict(pl.read_csv(d / f"{match_id}_dynamic_events.csv", infer_schema_length=100_000)
-                    .select("event_id", "attacking_side").iter_rows())
         sub = df.filter(pl.col("match_id") == match_id)
+        side = dict(sub.select("event_id", "attacking_side").iter_rows())
 
         # The snapshot frames of each possession: one every WINDOW_S back from its end (windows())
         snaps = {r["event_id"]: windows(r["frame_start"], r["frame_end"]) for r in sub.iter_rows(named=True)}
@@ -101,7 +96,7 @@ def build():
         for ts in snaps.values():
             for t in ts:
                 wanted |= {t, t - common.VEL_LAG}
-        frames = common.read_frames(d / f"{match_id}_tracking_extrapolated.jsonl", wanted)
+        frames = common.read_frames(match_id, wanted)
 
         for r in sub.iter_rows(named=True):
             s = -1.0 if side.get(r["event_id"]) == "right_to_left" else 1.0

@@ -7,6 +7,9 @@ common.N_VAL_MATCHES (2), which are held back for early stopping.
 The scores are printed; the only file written is the checkpoint
 outputs/ball_loss_gnn/ball_loss_gnn.pt.
 
+The match data is read from the OPENDATA_ROOT checkout if that environment variable is set,
+else streamed from GitHub (about 1.8 GB each run): set it when training repeatedly.
+
     bin/train_ball_loss_gnn.py
 """
 import time

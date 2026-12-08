@@ -15,11 +15,8 @@ and `oop_structure.` (`oop_structure.py`, the oop-block and play-on rules); they
 | Constant | Cell | Value | Purpose | Kind |
 |---|---|---|---|---|
 | `FPS` | 2 | `common.FPS` (10) | Tracking frames per second: frames to seconds in labels, timelines and the ball-speed test | setup |
-| `OPENDATA_ROOT` | environment variable (set in `.env`, see `.env.example`) | your path | The SkillCorner `opendata` checkout; `common.matches_dir()` reads it (no paths are hard-coded) | setup |
-| `OPENDATA_ROOT` | 3 | first of `CANDIDATES` that exists | Root of that checkout | setup |
-| `DATA_DIR` | 3 | `OPENDATA_ROOT / "data"` | Data folder | setup |
+| `OPENDATA_ROOT` | environment variable (optional) | your path, or unset | A local checkout of SkillCorner's `opendata` repository to read the match data from; if unset, the data is streamed from GitHub (URLs resolved with kloppy; `common.open_opendata_file`) | setup |
 | `MATCH_ID` | 3 | `1996435` (`1925299` commented out) | The match analysed; both are pose matches, left out of the models' training | **affects results** |
-| `MATCH_DIR` | 3 | `DATA_DIR / "matches" / MATCH_ID` | That match's files | setup |
 | `PITCH_LENGTH`, `PITCH_WIDTH` | 4 | from `match.json` | Pitch size, for drawing | display |
 | `TEAM_NAME` | 4 | `{team_id: short name}` | Team names in labels and tables | lookup |
 | `TEAM_COLOR` | 4 | home red `#d62728`, away blue `#1f77b4` | Team colours in the animations | display |
