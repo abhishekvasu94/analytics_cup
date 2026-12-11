@@ -48,7 +48,7 @@ P(loss) = (1 − P(release)) × P(dispossessed) + P(release) × Σ_j P(pass to j
 P(progression) = Σ_(targets j) P(pass to j) × (1 − P(pass to j fails))
 ```
 
-To identify the targets to calculate P(progression), a convex hull is drawn around the OOP structure. A player is a target if he is positioned inside the OOP hull INSIDE_BEYOND_M(=2.0) meters ahead of the most advanced OOP player, or is outside the hull OUTSIDE_BEYOND_M(=10.0) meters ahead of the most advanced OOP player.
+To identify the targets to calculate P(progression), a convex hull is drawn around the OOP structure. A player is a target if he is positioned inside the OOP hull INSIDE_BEYOND_M(=2.0) meters ahead of the most advanced OOP player, or is outside the hull OUTSIDE_BEYOND_M(=10.0) meters ahead of the most advanced OOP player. In addition to this, the target must be ahead of the ball possessor.
 
 An illustration of P(loss) and P(progression) as a build-up sequence evolves is shown below:
 
@@ -62,6 +62,11 @@ The P(loss) score allows us to also understand pressing dynamics and assign an i
 An illustration of the press credit for the same build-up sequence is shown below:
 
 ![Press Credit](./viz/ploss_counterfactual.gif)
+
+
+### Future Work
+
+In this work, we use the same pass predictor network in both the P(loss) and P(progression) calculations. The intention here is to not overcomplicate the project. However, we believe that training a separate pass predictor network that takes into consideration each passing option's ball progression potential will lead to better results.
 
 
 ## How to run the code

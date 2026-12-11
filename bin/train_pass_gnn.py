@@ -1,16 +1,7 @@
 #!/usr/bin/env python3
-"""Train the pass GNN (tracking_gnn.pass_gnn): grouped cross-validation over
-N_FOLDS folds of whole matches, scored on the held-out own-half passes
-(pg.cross_validate), then the final model on every match except
-common.N_VAL_MATCHES (2), which are held back for early stopping.
-
-The scores are printed; the only file written is the checkpoint
-outputs/pass_gnn/pass_gnn_22.pt.
-
+"""Train the pass GNN
 The match data is read from the OPENDATA_ROOT checkout if that environment variable is set,
-else streamed from GitHub (about 1.8 GB each run): set it when training repeatedly.
-
-    bin/train_pass_gnn.py
+else streamed from GitHub
 """
 import time
 from pathlib import Path

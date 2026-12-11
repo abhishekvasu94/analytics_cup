@@ -158,7 +158,7 @@ def make_graph(pos, vel, team_of, keepers, passer, team_id):
 
 
 def collate(samples, mirror=False):
-    """Pad a list of graphs to MAX_N nodes; `mirror` flips y at random per sample."""
+    """Pad a list of graphs to MAX_N nodes; `mirror` introduces a data augmentation by flippiningg y at random per sample."""
     b = len(samples)
     nodes = np.zeros((b, MAX_N, len(NODE_FEATURES)), np.float32)
     xy = np.zeros((b, MAX_N, 2), np.float32)
